@@ -58,8 +58,10 @@ func (b *Batcher) Send(ctx context.Context, f Frame) error {
 func (b *Batcher) Close() { b.once.Do(func() { close(b.closed) }) }
 
 // Run drains the queue, calling write once per coalesced batch, until ctx ends,
-// the Batcher is closed or write fails.
-func (b *Batcher) Run(ctx context.Context, write func(context.Context, []byte) error) error {
+// the Batcher is closed or write fails. opaque tells write that every frame in
+// the batch is already-encrypted end-to-end data (TypeSData), so compressing
+// the batch again would be wasted CPU.
+func (b *Batcher) Run(ctx context.Context, write func(ctx context.Context, batch []byte, opaque bool) error) error {
 	buf := make([]byte, 0, 32<<10)
 	for {
 		var f Frame
@@ -71,18 +73,19 @@ func (b *Batcher) Run(ctx context.Context, write func(context.Context, []byte) e
 			return ctx.Err()
 		}
 		buf = f.Append(buf[:0])
-		n := 1
+		n, opaque := 1, f.Type == TypeSData
 	drain:
 		for len(buf) < b.maxBatch {
 			select {
 			case f = <-b.q:
 				buf = f.Append(buf)
 				n++
+				opaque = opaque && f.Type == TypeSData
 			default:
 				break drain
 			}
 		}
-		if err := write(ctx, buf); err != nil {
+		if err := write(ctx, buf, opaque); err != nil {
 			return err
 		}
 		b.FramesOut.Add(uint64(n))

@@ -16,6 +16,9 @@ func TestRoundTrip(t *testing.T) {
 		{Type: TypeEvent, SID: 0, Payload: nil},
 		{Type: TypeCancel, SID: 2, Corr: 9},
 		{Type: TypeClose, SID: 2},
+		{Type: TypeSOpen, SID: 5},
+		{Type: TypeSData, SID: 5, Payload: []byte{1, 2, 3}},
+		{Type: TypeSReject, SID: 5},
 	}
 	var b []byte
 	for i := range in {
@@ -59,7 +62,7 @@ func TestBatcherCoalesces(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		b.Run(ctx, func(_ context.Context, p []byte) error {
+		b.Run(ctx, func(_ context.Context, p []byte, _ bool) error {
 			msgs = append(msgs, append([]byte(nil), p...))
 			cancel()
 			return nil

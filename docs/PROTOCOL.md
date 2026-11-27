@@ -1,13 +1,23 @@
 # Device ⇄ relay protocol (`wifimcp.v1`)
 
-One WebSocket per device (`GET /ws/device`, subprotocol `wifimcp.v1`,
-permessage-deflate negotiated when both sides allow it).
+One WebSocket per device. Two flavours:
+
+| endpoint | encryption | compression | availability |
+|---|---|---|---|
+| `GET /wms/device` | **WMS1** (see [SECURITY.md](SECURITY.md)): Noise_NK handshake, then every message below travels as AEAD records | deflate *before* encrypting | always |
+| `GET /ws/device` | none (rely on TLS) | permessage-deflate | only with `relay -plain` |
+
+On `/wms/device` the "text messages" below are the first encrypted messages after
+the handshake; frames are sent as encrypted binary records. AI-side bridges use
+`GET /wms/client/{route}` (subprotocol `wms1`): the relay shuttles their
+handshake messages and records to the device as `SOpen/SData` frames and never
+decrypts them.
 
 ## Handshake (JSON text messages)
 
 ```
-device → relay  {"t":"hello","v":1,"enroll_key":"…" | "secret":"dsk_…","name":"Pixel","meta":{…},"rotate":false,"ttl":86400}
-relay  → device {"t":"welcome","device_id":"…","secret":"dsk_…"(first time),"token":"mcp_…"(new/rotated),"base":"https://…","expires":1795870000,"resumed":true}
+device → relay  {"t":"hello","v":1,"enroll_key":"…" | "secret":"dsk_…","name":"Pixel","meta":{…},"rotate":false,"ttl":86400,"route":"<32 hex>"}
+relay  → device {"t":"welcome","device_id":"…","secret":"dsk_…"(first time),"token":"mcp_…"(new/rotated),"base":"https://…","expires":1795870000,"resumed":true,"plain":false}
              or {"t":"error","code":"bad_enroll_key|unknown_device|rate_limited|bad_hello","message":"…"}
 ```
 
@@ -32,6 +42,9 @@ frame := type:u8  sid:uvarint  [corr:uvarint]  [len:uvarint  payload]
 | 5 | EVENT  | D→R |   | ✓ | JSON-RPC notification for `sid` (0 = every session) |
 | 6 | CLOSE  | both |  |   | session ended |
 | 7 | CANCEL | R→D | ✓ |   | client gave up on `corr` — abort the work (kills the process group) |
+| 8 | SOPEN  | R→D |   |   | new end-to-end (opaque) session `sid` for a bridge |
+| 9 | SDATA  | both |  | ✓ | opaque bytes of that session: WMS1 handshake message or AEAD record |
+| 10 | SREJECT | D→R |  |   | device refused the handshake: relay drops `sid`, counts a failure for the client's IP |
 
 Design points
 

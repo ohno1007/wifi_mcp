@@ -6,11 +6,15 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/ohno1007/wifi_mcp/internal/secure"
 )
 
 // Record is a registered device. Only SHA-256 hashes of its credentials are
@@ -23,6 +27,7 @@ type Record struct {
 	TokenHash  string            `json:"token_hash"`
 	Created    int64             `json:"created"`
 	Expires    int64             `json:"expires,omitempty"` // unix seconds, 0 = never
+	Route      string            `json:"route,omitempty"`   // E2E route id bridges connect to
 	LastSeen   int64             `json:"last_seen"`
 }
 
@@ -31,6 +36,7 @@ func (r Record) Expired(now time.Time) bool { return r.Expires != 0 && now.Unix(
 
 type storeFile struct {
 	EnrollKey string   `json:"enroll_key,omitempty"`
+	StaticKey string   `json:"static_key,omitempty"` // relay's X25519 private key (base64url)
 	Devices   []Record `json:"devices"`
 }
 
@@ -39,6 +45,9 @@ type Store struct {
 	path      string
 	mu        sync.RWMutex
 	enrollKey string
+	static    secure.Key
+	hasStatic bool
+	byRoute   map[string]*Record
 	byID      map[string]*Record
 	bySecret  map[string]*Record
 	byToken   map[string]*Record
@@ -68,7 +77,7 @@ func randHex(n int) string {
 
 // OpenStore loads path (created on first write). An empty path means memory only.
 func OpenStore(path string) (*Store, error) {
-	s := &Store{path: path, byID: map[string]*Record{}, bySecret: map[string]*Record{}, byToken: map[string]*Record{}}
+	s := &Store{path: path, byID: map[string]*Record{}, bySecret: map[string]*Record{}, byToken: map[string]*Record{}, byRoute: map[string]*Record{}}
 	if path == "" {
 		return s, nil
 	}
@@ -84,6 +93,16 @@ func OpenStore(path string) (*Store, error) {
 		return nil, err
 	}
 	s.enrollKey = f.EnrollKey
+	if f.StaticKey != "" {
+		raw, err := secure.DecodeKey(f.StaticKey)
+		if err != nil {
+			return nil, fmt.Errorf("%s: bad static_key: %w", path, err)
+		}
+		if s.static, err = secure.KeyFromPrivate(raw); err != nil {
+			return nil, err
+		}
+		s.hasStatic = true
+	}
 	for i := range f.Devices {
 		s.index(&f.Devices[i])
 	}
@@ -94,6 +113,9 @@ func (s *Store) index(r *Record) {
 	s.byID[r.ID] = r
 	s.bySecret[r.SecretHash] = r
 	s.byToken[r.TokenHash] = r
+	if r.Route != "" {
+		s.byRoute[r.Route] = r
+	}
 }
 
 func (s *Store) persistLocked() error {
@@ -102,6 +124,9 @@ func (s *Store) persistLocked() error {
 		return nil
 	}
 	f := storeFile{EnrollKey: s.enrollKey}
+	if s.hasStatic {
+		f.StaticKey = secure.EncodeKey(s.static.Private[:])
+	}
 	for _, r := range s.byID {
 		f.Devices = append(f.Devices, *r)
 	}
@@ -118,6 +143,57 @@ func (s *Store) persistLocked() error {
 		return err
 	}
 	return os.Rename(tmp, s.path)
+}
+
+// StaticKey returns the relay's long-term X25519 key, creating and saving it
+// on first use. Devices pin its public half.
+func (s *Store) StaticKey() (secure.Key, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.hasStatic {
+		k, err := secure.GenerateKey()
+		if err != nil {
+			return secure.Key{}, err
+		}
+		s.static, s.hasStatic = k, true
+		if err := s.persistLocked(); err != nil {
+			return secure.Key{}, err
+		}
+	}
+	return s.static, nil
+}
+
+// SetRoute registers the E2E route of device id. A route already owned by a
+// different device is refused, so nobody can squat on someone else's address.
+func (s *Store) SetRoute(id, route string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.byID[id]
+	if r == nil {
+		return errors.New("unknown device")
+	}
+	if o := s.byRoute[route]; o != nil && o.ID != id {
+		return errors.New("route already registered by another device")
+	}
+	if r.Route == route {
+		return nil
+	}
+	if r.Route != "" {
+		delete(s.byRoute, r.Route)
+	}
+	r.Route = route
+	s.byRoute[route] = r
+	return s.persistLocked()
+}
+
+// LookupRoute finds the device behind an E2E route.
+func (s *Store) LookupRoute(route string) (Record, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if r := s.byRoute[route]; r != nil {
+		return *r, true
+	}
+	return Record{}, false
 }
 
 // EnrollKey returns the shared secret devices need to register.
@@ -241,6 +317,7 @@ func (s *Store) Prune(olderThan time.Duration, keep func(id string) bool) int {
 			delete(s.byID, id)
 			delete(s.bySecret, r.SecretHash)
 			delete(s.byToken, r.TokenHash)
+			delete(s.byRoute, r.Route)
 			n++
 		}
 	}

@@ -1,6 +1,7 @@
 // Package device is the relay client run by mcpd: it dials the relay, obtains
-// an MCP URL, and serves MCP requests (forwarded over the WebSocket) with the
-// local tool set.
+// its addresses, and serves MCP requests with the local tool set — either
+// forwarded by the relay (plain HTTP mode) or arriving end-to-end encrypted
+// from an AI-side bridge.
 package device
 
 import (
@@ -22,19 +23,23 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/ohno1007/wifi_mcp/internal/mcp"
+	"github.com/ohno1007/wifi_mcp/internal/secure"
 	"github.com/ohno1007/wifi_mcp/internal/wire"
 )
 
 // Options configures the client.
 type Options struct {
-	Server      string // https://relay.example.com (ws/wss also accepted)
+	Server      string // wms://host:port, wmss://…, or http(s)://, ws(s):// (scheme only chooses TLS vs. cleartext)
 	EnrollKey   string
 	Name        string
 	StatePath   string
-	TTL         time.Duration // requested token lifetime (0 = relay default)
-	Rotate      bool          // ask for a fresh MCP URL on startup
-	Compression websocket.CompressionMode
-	CAFile      string // extra trusted root CAs (PEM)
+	TTL         time.Duration             // requested lifetime of the plain MCP URL (0 = relay default)
+	Rotate      bool                      // new addresses on startup: invalidates the old E2E address and plain URL
+	RelayKey    []byte                    // relay's WMS1 public key (32 bytes): encrypts and authenticates the link
+	AllowPlain  bool                      // permit an unencrypted link (no RelayKey, cleartext scheme)
+	NoCompress  bool                      // never deflate before encrypting
+	Compression websocket.CompressionMode // permessage-deflate for plain links
+	CAFile      string                    // extra trusted root CAs (PEM) for TLS
 	Meta        map[string]string
 	MaxInflight int // concurrent tool calls (default 64)
 
@@ -44,17 +49,20 @@ type Options struct {
 	HTTP    *http.Client
 }
 
-// Info describes the device's public MCP endpoints.
+// Info describes how to reach this device.
 type Info struct {
-	DeviceID string
-	MCPURL   string // Streamable HTTP
-	SSEURL   string // legacy HTTP+SSE
-	Expires  time.Time
-	Resumed  bool
-	Reissued bool // token is new this run
+	DeviceID   string
+	E2EAddress string // wms://relay/…/wms1_… for mcpc: end-to-end encrypted
+	MCPURL     string // plain Streamable HTTP URL (empty unless the relay serves plain HTTP)
+	SSEURL     string // plain legacy SSE URL
+	Expires    time.Time
+	Resumed    bool
+	Reissued   bool // plain token is new this run
+	Secure     bool // device↔relay link is WMS1-encrypted
+	RelayFP    string
 }
 
-// FatalError means retrying cannot help (bad enroll key...).
+// FatalError means retrying cannot help (bad enroll key, wrong pinned key...).
 type FatalError struct{ Code, Msg string }
 
 func (e *FatalError) Error() string { return e.Code + ": " + e.Msg }
@@ -63,15 +71,19 @@ func (e *FatalError) Error() string { return e.Code + ": " + e.Msg }
 type Client struct {
 	opt     Options
 	log     *slog.Logger
-	wsURL   string
-	httpURL string
+	wsBase  string // ws(s)://host[/prefix]
+	httpURL string // http(s)://host[/prefix]
 	httpc   *http.Client
 
+	key     secure.Key
+	pairing secure.Pairing
+	e2e     *e2eHub
+
 	rotate bool // consumed on first successful hello
-	sem    chan struct{}
+	slots  *slots
 }
 
-// New validates options and prepares the client.
+// New validates options, loads or creates the device's end-to-end identity.
 func New(opt Options) (*Client, error) {
 	if opt.Handler == nil {
 		return nil, errors.New("Handler is required")
@@ -85,11 +97,51 @@ func New(opt Options) (*Client, error) {
 	if opt.MaxInflight <= 0 {
 		opt.MaxInflight = 64
 	}
-	ws, hs, err := normalizeServer(opt.Server)
+	ws, hs, cleartext, wmsScheme, err := normalizeServer(opt.Server)
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{opt: opt, log: opt.Log, wsURL: ws, httpURL: hs, rotate: opt.Rotate, sem: make(chan struct{}, opt.MaxInflight)}
+	switch {
+	case len(opt.RelayKey) != 0 && len(opt.RelayKey) != 32:
+		return nil, errors.New("relay key must be 32 bytes")
+	case len(opt.RelayKey) == 0 && wmsScheme:
+		return nil, errors.New("wms:// needs the relay's public key (--relay-key): that is what makes the link secure")
+	case len(opt.RelayKey) == 0 && cleartext && !opt.AllowPlain:
+		return nil, errors.New("refusing an unencrypted link to the relay: pass --relay-key (WMS1 encryption), use https://, or --allow-plain if you really mean it")
+	}
+	c := &Client{opt: opt, log: opt.Log, wsBase: ws, httpURL: hs, rotate: opt.Rotate, slots: newSlots(opt.MaxInflight)}
+
+	// device identity: static key + pairing secret, created once and persisted
+	st := loadState(opt.StatePath)
+	if st.StaticKey == "" {
+		k, err := secure.GenerateKey()
+		if err != nil {
+			return nil, err
+		}
+		st.StaticKey = secure.EncodeKey(k.Private[:])
+	}
+	if st.E2ESecret == "" || opt.Rotate {
+		s, err := secure.NewSecret()
+		if err != nil {
+			return nil, err
+		}
+		st.E2ESecret = secure.EncodeKey(s[:])
+	}
+	if err := saveState(opt.StatePath, st); err != nil {
+		opt.Log.Warn("cannot save state (addresses will change after restart)", "err", err, "path", opt.StatePath)
+	}
+	priv, err1 := secure.DecodeKey(st.StaticKey)
+	sec, err2 := secure.DecodeKey(st.E2ESecret)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("corrupt keys in %s (delete the file to start over)", opt.StatePath)
+	}
+	if c.key, err = secure.KeyFromPrivate(priv); err != nil {
+		return nil, err
+	}
+	copy(c.pairing.Secret[:], sec)
+	c.pairing.DevicePub = c.key.Public
+	c.e2e = newE2EHub(c.key, c.pairing, opt.Name, !opt.NoCompress, opt.Handler, c.slots, opt.Log)
+
 	c.httpc = opt.HTTP
 	if c.httpc == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
@@ -112,30 +164,37 @@ func New(opt Options) (*Client, error) {
 	return c, nil
 }
 
-func normalizeServer(s string) (wsURL, httpURL string, err error) {
+// Address returns the end-to-end pairing token (what follows the host in the address).
+func (c *Client) PairingToken() string { return c.pairing.Token() }
+
+func normalizeServer(s string) (wsBase, httpBase string, cleartext, wms bool, err error) {
 	if s == "" {
-		return "", "", errors.New("relay server address is required (--server)")
+		return "", "", false, false, errors.New("relay server address is required (--server)")
 	}
 	if !strings.Contains(s, "://") {
-		s = "https://" + s
+		s = "wms://" + s
 	}
 	u, err := url.Parse(s)
 	if err != nil || u.Host == "" {
-		return "", "", fmt.Errorf("bad server address %q", s)
+		return "", "", false, false, fmt.Errorf("bad server address %q", s)
 	}
 	path := strings.TrimRight(u.Path, "/")
 	h, w := *u, *u
 	switch u.Scheme {
 	case "http", "ws":
-		h.Scheme, w.Scheme = "http", "ws"
+		h.Scheme, w.Scheme, cleartext = "http", "ws", true
 	case "https", "wss":
 		h.Scheme, w.Scheme = "https", "wss"
+	case "wms":
+		h.Scheme, w.Scheme, cleartext, wms = "http", "ws", true, true
+	case "wmss":
+		h.Scheme, w.Scheme, wms = "https", "wss", true
 	default:
-		return "", "", fmt.Errorf("unsupported scheme %q", u.Scheme)
+		return "", "", false, false, fmt.Errorf("unsupported scheme %q", u.Scheme)
 	}
-	h.Path, w.Path = path, path+"/ws/device"
-	h.RawQuery, w.RawQuery = "", ""
-	return w.String(), h.String(), nil
+	h.Path, w.Path = path, path
+	h.RawQuery, w.RawQuery, h.Fragment, w.Fragment = "", "", "", ""
+	return w.String(), h.String(), cleartext, wms, nil
 }
 
 // Run keeps the link up until ctx ends or a FatalError occurs.
@@ -168,42 +227,83 @@ func (c *Client) Run(ctx context.Context) error {
 
 func (c *Client) session(ctx context.Context) error {
 	st := loadState(c.opt.StatePath)
-	if st.Server != c.httpURL { // pointed at a different relay: old identity is meaningless
-		st = State{Server: c.httpURL}
+	if st.Server != c.httpURL { // pointed at a different relay: the old relay identity is meaningless
+		st = State{Server: c.httpURL, StaticKey: st.StaticKey, E2ESecret: st.E2ESecret}
 	}
+	secureLink := len(c.opt.RelayKey) == 32
 
+	dialURL := c.wsBase + "/ws/device"
+	opts := &websocket.DialOptions{
+		HTTPClient: c.httpc, Subprotocols: []string{wire.Subprotocol},
+		CompressionMode: c.opt.Compression, CompressionThreshold: 256,
+	}
+	if secureLink {
+		dialURL = c.wsBase + "/wms/device"
+		opts.CompressionMode = websocket.CompressionDisabled // WMS1 deflates before encrypting
+	}
 	dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
-	ws, resp, err := websocket.Dial(dctx, c.wsURL, &websocket.DialOptions{
-		HTTPClient:           c.httpc,
-		Subprotocols:         []string{wire.Subprotocol},
-		CompressionMode:      c.opt.Compression,
-		CompressionThreshold: 256,
-	})
+	ws, resp, err := websocket.Dial(dctx, dialURL, opts)
 	dcancel()
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
 			return &FatalError{wire.CodeRateLimited, "relay is rate limiting this IP; wait a minute and retry"}
 		}
+		if resp != nil && resp.StatusCode == http.StatusNotFound && secureLink {
+			return &FatalError{"no_wms", "relay does not offer /wms/device (too old?)"}
+		}
 		return err
 	}
 	defer ws.CloseNow()
-	ws.SetReadLimit(wire.MaxMessage)
 
-	hello := wire.Hello{T: "hello", V: wire.Version, EnrollKey: c.opt.EnrollKey, Secret: st.Secret,
-		Name: c.opt.Name, Meta: c.opt.Meta, TTL: int64(c.opt.TTL / time.Second),
-		Rotate: c.rotate || (st.Secret != "" && st.Token == "")}
-	hb, _ := json.Marshal(hello)
 	hctx, hcancel := context.WithTimeout(ctx, 15*time.Second)
 	defer hcancel()
-	if err := ws.Write(hctx, websocket.MessageText, hb); err != nil {
+	var (
+		send  func([]byte) error
+		recv  func() ([]byte, error)
+		link  wire.Link
+		raise func()
+	)
+	if secureLink {
+		ws.SetReadLimit(wire.SecureReadLimit)
+		sc, _, err := secure.Dial(hctx, wire.WSMsg{C: ws}, secure.Config{PeerStatic: c.opt.RelayKey, Prologue: secure.LinkPrologue}, nil)
+		if err != nil {
+			// The relay answers a handshake it cannot verify with a policy-violation close and no
+			// explanation (it must not help an attacker): that is how a wrong pinned key looks.
+			if errors.Is(err, secure.ErrHandshake) || websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
+				return &FatalError{"relay_key_mismatch", "the server did not prove it holds the pinned relay key " +
+					secure.Fingerprint(c.opt.RelayKey) + " — wrong --relay-key, or someone is impersonating the relay"}
+			}
+			return fmt.Errorf("secure handshake: %w", err)
+		}
+		sc.SetMaxMessage(64 << 10)
+		send = func(b []byte) error { return sc.Send(hctx, b, false) }
+		recv = func() ([]byte, error) { return sc.Recv(hctx) }
+		link = wire.NewSecureLink(ws, sc)
+		raise = func() { sc.SetMaxMessage(wire.MaxMessage) }
+	} else {
+		ws.SetReadLimit(wire.MaxMessage)
+		send = func(b []byte) error { return ws.Write(hctx, websocket.MessageText, b) }
+		recv = func() ([]byte, error) {
+			typ, data, err := ws.Read(hctx)
+			if err == nil && typ != websocket.MessageText {
+				err = errors.New("unexpected binary message")
+			}
+			return data, err
+		}
+		link = wire.NewPlainLink(ws)
+		raise = func() {}
+	}
+
+	hello := wire.Hello{T: "hello", V: wire.Version, EnrollKey: c.opt.EnrollKey, Secret: st.Secret,
+		Name: c.opt.Name, Meta: c.opt.Meta, TTL: int64(c.opt.TTL / time.Second), Route: c.pairing.Route(),
+		Rotate: c.rotate || (st.Secret != "" && st.Token == "")}
+	hb, _ := json.Marshal(hello)
+	if err := send(hb); err != nil {
 		return err
 	}
-	typ, data, err := ws.Read(hctx)
+	data, err := recv()
 	if err != nil {
 		return fmt.Errorf("handshake: %w", err)
-	}
-	if typ != websocket.MessageText {
-		return errors.New("handshake: unexpected binary message")
 	}
 	var head struct {
 		T string `json:"t"`
@@ -214,7 +314,8 @@ func (c *Client) session(ctx context.Context) error {
 		_ = json.Unmarshal(data, &em)
 		if em.Code == wire.CodeUnknownDev && c.opt.EnrollKey != "" { // relay lost our record: enroll afresh
 			c.log.Warn("relay does not know this device any more, re-enrolling")
-			_ = saveState(c.opt.StatePath, State{Server: c.httpURL})
+			st.Secret, st.Token, st.DeviceID = "", "", ""
+			_ = saveState(c.opt.StatePath, st)
 			return errors.New("re-enrolling")
 		}
 		return &FatalError{em.Code, em.Message}
@@ -224,6 +325,7 @@ func (c *Client) session(ctx context.Context) error {
 		return errors.New("handshake: bad welcome")
 	}
 	hcancel()
+	raise()
 
 	reissued := wl.Token != ""
 	st.DeviceID = wl.DeviceID
@@ -239,36 +341,53 @@ func (c *Client) session(ctx context.Context) error {
 		st.Base = c.httpURL
 	}
 	if err := saveState(c.opt.StatePath, st); err != nil {
-		c.log.Warn("cannot save state (URL will change after restart)", "err", err, "path", c.opt.StatePath)
+		c.log.Warn("cannot save state (addresses will change after restart)", "err", err, "path", c.opt.StatePath)
 	}
 	c.rotate = false
-	if st.Token == "" {
-		return &FatalError{"no_token", "relay did not issue a token"}
+
+	info := Info{DeviceID: wl.DeviceID, E2EAddress: e2eAddress(st.Base, c.pairing.Token()),
+		Resumed: wl.Resumed, Reissued: reissued, Secure: secureLink}
+	if secureLink {
+		info.RelayFP = secure.Fingerprint(c.opt.RelayKey)
 	}
-	base := st.Base
-	info := Info{DeviceID: wl.DeviceID, MCPURL: base + "/mcp/" + st.Token, SSEURL: base + "/sse/" + st.Token,
-		Resumed: wl.Resumed, Reissued: reissued}
+	if wl.Plain && st.Token != "" {
+		info.MCPURL, info.SSEURL = st.Base+"/mcp/"+st.Token, st.Base+"/sse/"+st.Token
+	}
 	if wl.Expires != 0 {
 		info.Expires = time.Unix(wl.Expires, 0)
 	}
 	if c.opt.OnReady != nil {
 		c.opt.OnReady(info)
 	}
-	return c.serve(ctx, ws)
+	return c.serve(ctx, link)
+}
+
+// e2eAddress turns the relay's base URL into the address mcpc takes.
+func e2eAddress(base, token string) string {
+	u, err := url.Parse(base)
+	if err != nil {
+		return base + "/" + token
+	}
+	u.Scheme = map[string]string{"https": "wmss", "wss": "wmss"}[u.Scheme]
+	if u.Scheme == "" {
+		u.Scheme = "wms"
+	}
+	return strings.TrimRight(u.String(), "/") + "/" + token
 }
 
 // serve pumps frames until the link drops.
-func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
+func (c *Client) serve(ctx context.Context, link wire.Link) error {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	bt := wire.NewBatcher(2048, 256<<10)
 	defer bt.Close()
+	defer link.Close()
 
 	go func() {
-		_ = bt.Run(cctx, func(ctx context.Context, b []byte) error {
+		_ = bt.Run(cctx, func(ctx context.Context, b []byte, opaque bool) error {
 			wctx, wc := context.WithTimeout(ctx, 30*time.Second)
 			defer wc()
-			return ws.Write(wctx, websocket.MessageBinary, b)
+			return link.WriteBatch(wctx, b, opaque)
 		})
 		cancel()
 	}()
@@ -281,7 +400,7 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 				return
 			case <-t.C:
 				pctx, pc := context.WithTimeout(cctx, 10*time.Second)
-				err := ws.Ping(pctx)
+				err := link.Ping(pctx)
 				pc()
 				if err != nil {
 					c.log.Warn("relay ping failed", "err", err)
@@ -292,8 +411,14 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 		}
 	}()
 
+	send := func(f wire.Frame) error {
+		sctx, sc := context.WithTimeout(cctx, 10*time.Second)
+		defer sc()
+		return bt.Send(sctx, f)
+	}
+
 	var mu sync.Mutex
-	sessions := map[uint32]*mcp.Session{}
+	sessions := map[uint32]*mcp.Session{} // plain (relay-terminated) MCP sessions
 	inflight := map[uint64]context.CancelFunc{}
 	session := func(sid uint32) *mcp.Session {
 		mu.Lock()
@@ -307,17 +432,12 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 	}
 	defer func() {
 		mu.Lock()
-		defer mu.Unlock()
 		for _, s := range sessions {
 			s.CancelAll()
 		}
+		mu.Unlock()
+		c.e2e.closeAll()
 	}()
-
-	reply := func(f wire.Frame) {
-		sctx, sc := context.WithTimeout(cctx, 10*time.Second)
-		defer sc()
-		_ = bt.Send(sctx, f)
-	}
 
 	handle := func(f wire.Frame) error {
 		switch f.Type {
@@ -331,6 +451,7 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 			if s != nil {
 				s.CancelAll()
 			}
+			c.e2e.close(f.SID)
 		case wire.TypeNotif:
 			c.opt.Handler.Handle(cctx, session(f.SID), f.Payload)
 		case wire.TypeCancel:
@@ -340,22 +461,26 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 			if cf != nil {
 				cf()
 			}
+		case wire.TypeSOpen:
+			if !c.e2e.open(cctx, f.SID) {
+				_ = send(wire.Frame{Type: wire.TypeClose, SID: f.SID})
+			}
+		case wire.TypeSData:
+			c.e2e.data(f.SID, f.Payload, send)
 		case wire.TypeReq:
 			sess := session(f.SID)
-			select {
-			case c.sem <- struct{}{}:
-			default:
-				reply(wire.Frame{Type: wire.TypeResp, SID: f.SID, Corr: f.Corr,
-					Payload: mcp.ErrorResponse(extractID(f.Payload), mcp.CodeBusy, "device busy: too many concurrent calls")})
-				return nil
-			}
 			rctx, rcancel := context.WithCancel(cctx)
 			mu.Lock()
-			inflight[f.Corr] = rcancel
+			inflight[f.Corr] = rcancel // registered before queueing so a CANCEL also stops a call that is still waiting
 			mu.Unlock()
 			go func() {
-				defer func() { <-c.sem }()
-				resp := c.opt.Handler.Handle(rctx, sess, f.Payload)
+				var resp []byte
+				if c.slots.acquire(rctx) {
+					resp = c.opt.Handler.Handle(rctx, sess, f.Payload)
+					c.slots.release()
+				} else if rctx.Err() == nil {
+					resp = mcp.ErrorResponse(extractID(f.Payload), mcp.CodeBusy, "device busy: too many queued calls")
+				}
 				mu.Lock()
 				delete(inflight, f.Corr)
 				mu.Unlock()
@@ -367,22 +492,19 @@ func (c *Client) serve(ctx context.Context, ws *websocket.Conn) error {
 				if resp == nil {
 					resp = mcp.ErrorResponse(extractID(f.Payload), mcp.CodeInternal, "no response produced")
 				}
-				reply(wire.Frame{Type: wire.TypeResp, SID: f.SID, Corr: f.Corr, Payload: resp})
+				_ = send(wire.Frame{Type: wire.TypeResp, SID: f.SID, Corr: f.Corr, Payload: resp})
 			}()
 		}
 		return nil
 	}
 
 	for {
-		typ, data, err := ws.Read(cctx)
+		data, err := link.ReadBatch(cctx)
 		if err != nil {
 			if cctx.Err() != nil && ctx.Err() == nil {
 				return errors.New("link lost")
 			}
 			return err
-		}
-		if typ != websocket.MessageBinary {
-			continue
 		}
 		if err := wire.Decode(data, handle); err != nil {
 			return fmt.Errorf("bad frame from relay: %w", err)

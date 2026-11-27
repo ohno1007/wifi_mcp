@@ -36,7 +36,8 @@ func rpcError(id json.RawMessage, code int, msg string) []byte {
 
 // devConn is one live WebSocket link to a device.
 type devConn struct {
-	ws     *websocket.Conn
+	ws     *websocket.Conn // for close codes
+	link   wire.Link       // data plane (plain or WMS1-encrypted)
 	bt     *wire.Batcher
 	cancel context.CancelFunc
 	since  time.Time
@@ -95,6 +96,9 @@ func (d *Device) attach(c *devConn) *devConn {
 	}
 	d.mu.Unlock()
 	failAll(lost, "device reconnected")
+	if old != nil {
+		d.closeOpaque() // the device lost its end-to-end state with the old link
+	}
 	return old
 }
 
@@ -108,6 +112,25 @@ func (d *Device) detach(c *devConn) {
 	}
 	d.mu.Unlock()
 	failAll(lost, "device disconnected")
+	if lost != nil || c != nil {
+		d.closeOpaque()
+	}
+}
+
+// closeOpaque ends every end-to-end session: their state lived in the device
+// process and is gone once the link dropped; bridges will handshake afresh.
+func (d *Device) closeOpaque() {
+	d.mu.Lock()
+	var all []*Session
+	for _, s := range d.sessions {
+		if s.opaque {
+			all = append(all, s)
+		}
+	}
+	d.mu.Unlock()
+	for _, s := range all {
+		d.removeSession(s, false)
+	}
 }
 
 func failAll(m map[uint64]*pendingReq, why string) {
@@ -202,6 +225,15 @@ func (d *Device) onFrame(f wire.Frame) {
 		if s := d.sessionBySID(f.SID); s != nil {
 			s.publish(f.Payload)
 		}
+	case wire.TypeSData:
+		if s := d.sessionBySID(f.SID); s != nil && s.opaque {
+			s.publish(f.Payload)
+		}
+	case wire.TypeSReject:
+		if s := d.sessionBySID(f.SID); s != nil && s.opaque {
+			d.srv.lim.fail(s.ip) // someone without the pairing secret is knocking
+			d.removeSession(s, false)
+		}
 	case wire.TypeClose:
 		if s := d.sessionBySID(f.SID); s != nil {
 			d.removeSession(s, false)
@@ -222,6 +254,15 @@ func (d *Device) sessionByPub(pub string) *Session {
 }
 
 func (d *Device) newSession(ctx context.Context, legacy bool) (*Session, error) {
+	return d.create(ctx, &Session{legacy: legacy})
+}
+
+// newOpaque creates an end-to-end encrypted session (bridge ↔ device).
+func (d *Device) newOpaque(ctx context.Context, ip string) (*Session, error) {
+	return d.create(ctx, &Session{opaque: true, ip: ip})
+}
+
+func (d *Device) create(ctx context.Context, s *Session) (*Session, error) {
 	d.mu.Lock()
 	if d.conn == nil {
 		d.mu.Unlock()
@@ -235,12 +276,16 @@ func (d *Device) newSession(ctx context.Context, legacy bool) (*Session, error) 
 	if d.nextSID == 0 {
 		d.nextSID = 1
 	}
-	s := &Session{dev: d, sid: d.nextSID, pub: randHex(16), legacy: legacy, subs: map[*subscriber]struct{}{}}
+	s.dev, s.sid, s.pub, s.subs = d, d.nextSID, randHex(16), map[*subscriber]struct{}{}
 	s.touch()
 	d.sessions[s.sid] = s
 	d.byPub[s.pub] = s
 	d.mu.Unlock()
-	if err := d.send(ctx, wire.Frame{Type: wire.TypeOpen, SID: s.sid}); err != nil {
+	typ := wire.TypeOpen
+	if s.opaque {
+		typ = wire.TypeSOpen
+	}
+	if err := d.send(ctx, wire.Frame{Type: typ, SID: s.sid}); err != nil {
 		d.removeSession(s, false)
 		return nil, err
 	}
@@ -310,6 +355,8 @@ type Session struct {
 	sid    uint32
 	pub    string // value of Mcp-Session-Id / SSE sessionId
 	legacy bool   // HTTP+SSE transport: responses go through the stream
+	opaque bool   // end-to-end encrypted: the relay only shuttles bytes (SData frames)
+	ip     string // opaque sessions: client address, for failure accounting
 
 	last atomic.Int64 // unix nanos of last client activity
 
@@ -361,6 +408,10 @@ func (s *Session) publish(p []byte) {
 		select {
 		case sub.ch <- p:
 		default:
+			if s.opaque { // a dropped record would corrupt the encrypted stream: end the session instead
+				go s.dev.removeSession(s, true)
+				return
+			}
 			s.dev.srv.log.Warn("subscriber queue full, dropping message", "device", s.dev.id, "sid", s.sid)
 		}
 	}

@@ -1,6 +1,6 @@
 // mcpd is the device-side program: an MCP server that runs ON the device
 // (as root on a rooted Android), reaches out to the relay over WebSocket and
-// prints an MCP URL that remote AI clients use to debug this device.
+// prints the address remote AI clients use to debug this device.
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 
 	"github.com/ohno1007/wifi_mcp/internal/device"
 	"github.com/ohno1007/wifi_mcp/internal/mcp"
+	"github.com/ohno1007/wifi_mcp/internal/secure"
 	"github.com/ohno1007/wifi_mcp/internal/tools"
 )
 
@@ -42,19 +43,22 @@ func prop(k string) string {
 
 func main() {
 	var (
-		server   = flag.String("server", envOr("MCPD_SERVER", ""), "relay address, e.g. https://mcp.example.com  [env MCPD_SERVER]")
+		server   = flag.String("server", envOr("MCPD_SERVER", ""), "relay address: wms://host:port (WMS1 encryption), wmss://… or https://…  [env MCPD_SERVER]")
+		relayKey = flag.String("relay-key", envOr("MCPD_RELAY_KEY", ""), "relay's public key, printed by the relay at startup: authenticates and encrypts the link  [env MCPD_RELAY_KEY]")
 		enroll   = flag.String("enroll-key", envOr("MCPD_ENROLL_KEY", ""), "relay enroll key, needed on first run  [env MCPD_ENROLL_KEY]")
 		name     = flag.String("name", "", "device name shown on the relay (default: model or hostname)")
 		state    = flag.String("state", "", "state file keeping the device identity (default: /data/local/tmp/mcpd-state.json on Android)")
-		ttl      = flag.Duration("ttl", 0, "requested lifetime of the MCP URL, e.g. 24h (0 = relay default)")
-		rotate   = flag.Bool("rotate", false, "request a brand-new MCP URL (invalidates the old one)")
+		ttl      = flag.Duration("ttl", 0, "requested lifetime of the plain-HTTP MCP URL, e.g. 24h (only relevant when the relay serves plain HTTP)")
+		rotate   = flag.Bool("rotate", false, "issue brand-new addresses (invalidates the old E2E address and plain URL)")
 		readonly = flag.Bool("readonly", false, "expose only read-only tools (no shell, no writes)")
 		maxOut   = flag.Int("max-output", 256<<10, "max bytes of text returned by one tool call")
 		dns      = flag.String("dns", "", "comma separated DNS servers to use first (Android has no resolv.conf)")
 		caFile   = flag.String("ca-file", "", "extra PEM CA bundle to trust for the relay's TLS")
-		compress = flag.String("compression", "takeover", "WebSocket compression: takeover | nocontext | off")
+		compress = flag.String("compression", "takeover", "WebSocket compression of plain links: takeover | nocontext | off")
+		noZ      = flag.Bool("no-compress", false, "never deflate before encrypting (slightly more traffic, no compression side channel)")
+		plain    = flag.Bool("allow-plain", false, "permit an UNENCRYPTED link to the relay (no --relay-key, http/ws): only for trusted networks")
 		stdio    = flag.Bool("stdio", false, "serve MCP on stdin/stdout instead of connecting to a relay (local testing)")
-		show     = flag.Bool("show", false, "print the saved MCP URL and exit")
+		show     = flag.Bool("show", false, "print the saved addresses and exit")
 		verbose  = flag.Bool("v", false, "debug logging")
 		ver      = flag.Bool("version", false, "print version")
 	)
@@ -70,7 +74,7 @@ func main() {
 	if *show {
 		info, ok := device.LoadInfo(statePath)
 		if !ok {
-			fmt.Fprintln(os.Stderr, "no saved URL in", statePath, "(run mcpd once to enroll)")
+			fmt.Fprintln(os.Stderr, "no saved address in", statePath, "(run mcpd once to enroll)")
 			os.Exit(1)
 		}
 		printBanner(info, "", *readonly)
@@ -93,6 +97,13 @@ func main() {
 		cm = websocket.CompressionDisabled
 	default:
 		fatal("bad --compression %q", *compress)
+	}
+	var rk []byte
+	if *relayKey != "" {
+		var err error
+		if rk, err = secure.DecodeKey(*relayKey); err != nil {
+			fatal("bad --relay-key: %v", err)
+		}
 	}
 
 	if servers := device.FixNetwork(splitList(*dns)); servers != nil {
@@ -138,6 +149,7 @@ func main() {
 
 	cl, err := device.New(device.Options{
 		Server: *server, EnrollKey: *enroll, Name: devName, StatePath: statePath, TTL: *ttl, Rotate: *rotate,
+		RelayKey: rk, AllowPlain: *plain, NoCompress: *noZ,
 		Compression: cm, CAFile: *caFile, Meta: meta, Handler: srv, Log: log,
 		OnReady: func(i device.Info) { printBanner(i, devName, *readonly) },
 	})
@@ -162,12 +174,27 @@ func printBanner(i device.Info, name string, readonly bool) {
 		fmt.Printf(" device : %s (id %s, uid=%d)\n", name, i.DeviceID, os.Geteuid())
 	}
 	fmt.Printf(" mode   : %s\n", mode)
-	fmt.Printf(" MCP URL: %s   (Streamable HTTP)\n", i.MCPURL)
-	fmt.Printf(" SSE URL: %s   (legacy SSE clients)\n", i.SSEURL)
-	if !i.Expires.IsZero() {
-		fmt.Printf(" expires: %s\n", i.Expires.Format(time.RFC3339))
+	switch {
+	case i.RelayFP != "":
+		fmt.Printf(" link   : WMS1 encrypted, relay key %s\n", i.RelayFP)
+	case name != "":
+		fmt.Println(" link   : NOT encrypted by WMS1 (TLS or a trusted network only)")
 	}
-	fmt.Println(" Anyone holding this URL can control this device. Do not share it.")
+	if i.E2EAddress != "" {
+		fmt.Println()
+		fmt.Println(" End-to-end encrypted address (use with mcpc on the AI machine):")
+		fmt.Printf("   %s\n", i.E2EAddress)
+		fmt.Printf("   claude mcp add my-device -- mcpc %s\n", i.E2EAddress)
+	}
+	if i.MCPURL != "" {
+		fmt.Println()
+		fmt.Println(" Plain HTTP endpoints (visible to the relay and to anyone on the path unless the relay is behind HTTPS):")
+		fmt.Printf("   MCP URL: %s\n   SSE URL: %s\n", i.MCPURL, i.SSEURL)
+	}
+	if !i.Expires.IsZero() {
+		fmt.Printf("\n plain URL expires: %s\n", i.Expires.Format(time.RFC3339))
+	}
+	fmt.Println("\n Anyone holding an address can control this device. Do not share it.")
 	fmt.Println("================================================================")
 	fmt.Println()
 }

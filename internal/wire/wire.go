@@ -40,6 +40,12 @@ const (
 	TypeEvent  FrameType = 5 // device→relay: JSON-RPC notification (sid 0 = broadcast)
 	TypeClose  FrameType = 6 // either way: session ended
 	TypeCancel FrameType = 7 // relay→device: client gave up on corr, abort the work
+
+	// End-to-end sessions: the relay forwards opaque bytes between an AI-side
+	// bridge and the device and never sees plaintext (see package secure).
+	TypeSOpen   FrameType = 8  // relay→device: new opaque session sid
+	TypeSData   FrameType = 9  // both ways: one handshake message or encrypted record
+	TypeSReject FrameType = 10 // device→relay: handshake refused, drop sid (counts as an auth failure)
 )
 
 func (t FrameType) hasCorr() bool {
@@ -47,7 +53,7 @@ func (t FrameType) hasCorr() bool {
 }
 
 func (t FrameType) hasPayload() bool {
-	return t == TypeReq || t == TypeNotif || t == TypeResp || t == TypeEvent
+	return t == TypeReq || t == TypeNotif || t == TypeResp || t == TypeEvent || t == TypeSData
 }
 
 // Frame is one multiplexed unit.
@@ -82,7 +88,7 @@ func Decode(msg []byte, fn func(Frame) error) error {
 	for len(msg) > 0 {
 		var f Frame
 		f.Type = FrameType(msg[0])
-		if f.Type < TypeOpen || f.Type > TypeCancel {
+		if f.Type < TypeOpen || f.Type > TypeSReject {
 			return fmt.Errorf("%w: unknown type %d", ErrMalformed, msg[0])
 		}
 		msg = msg[1:]
@@ -126,6 +132,7 @@ type Hello struct {
 	Name      string            `json:"name,omitempty"`
 	Meta      map[string]string `json:"meta,omitempty"`
 	Rotate    bool              `json:"rotate,omitempty"` // ask for a fresh MCP token
+	Route     string            `json:"route,omitempty"`  // E2E route id (hex) bridges use to find this device
 	TTL       int64             `json:"ttl,omitempty"`    // requested token lifetime, seconds (0 = server default)
 }
 
@@ -138,6 +145,7 @@ type Welcome struct {
 	Base     string `json:"base,omitempty"`    // the relay's configured public URL, if any; MCP URL = Base + "/mcp/" + token
 	Expires  int64  `json:"expires,omitempty"` // unix seconds, 0 = never
 	Resumed  bool   `json:"resumed,omitempty"`
+	Plain    bool   `json:"plain,omitempty"` // relay also serves unencrypted HTTP MCP endpoints (/mcp, /sse)
 }
 
 // ErrorMsg is sent instead of Welcome when the handshake fails.
@@ -153,4 +161,5 @@ const (
 	CodeUnknownDev   = "unknown_device" // secret not known → re-enroll
 	CodeRateLimited  = "rate_limited"
 	CodeBadHello     = "bad_hello"
+	CodeRouteTaken   = "route_taken"
 )

@@ -12,12 +12,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/ohno1007/wifi_mcp/internal/relay"
+	"github.com/ohno1007/wifi_mcp/internal/secure"
 )
 
 var version = "dev"
@@ -27,6 +29,17 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// portHint appends the listen port when no public URL (which carries its own) is configured.
+func portHint(listen, public string) string {
+	if public != "" {
+		return ""
+	}
+	if i := strings.LastIndex(listen, ":"); i >= 0 {
+		return listen[i:]
+	}
+	return ""
 }
 
 func main() {
@@ -44,6 +57,7 @@ func main() {
 		reqTO    = flag.Duration("request-timeout", 20*time.Minute, "max time for one MCP request")
 		idle     = flag.Duration("session-idle", 30*time.Minute, "drop MCP sessions idle this long")
 		maxSess  = flag.Int("max-sessions", 32, "max concurrent MCP sessions per device")
+		plain    = flag.Bool("plain", false, "ALSO serve the unencrypted HTTP MCP endpoints and plain device links (only safe behind HTTPS)")
 		verbose  = flag.Bool("v", false, "debug logging")
 		ver      = flag.Bool("version", false, "print version")
 	)
@@ -74,12 +88,22 @@ func main() {
 	srv, err := relay.New(relay.Config{
 		PublicURL: *public, DataFile: *data, EnrollKey: *enroll, TrustProxy: *trust,
 		MaxTTL: *maxTTL, DefaultTTL: *defTTL, Compression: cm,
-		RequestTimeout: *reqTO, SessionIdle: *idle, MaxSessions: *maxSess, Logger: log,
+		RequestTimeout: *reqTO, SessionIdle: *idle, MaxSessions: *maxSess, AllowPlain: *plain, Logger: log,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "relay:", err)
 		os.Exit(1)
 	}
+
+	pub := srv.PublicKey()
+	host := "YOUR_SERVER"
+	if *public != "" {
+		host = *public
+	}
+	fmt.Fprintf(os.Stderr, "\nrelay WMS1 public key : %s\n", secure.EncodeKey(pub))
+	fmt.Fprintf(os.Stderr, "relay key fingerprint : %s\n", secure.Fingerprint(pub))
+	fmt.Fprintf(os.Stderr, "on each device run    : mcpd -server wms://%s%s -relay-key %s -enroll-key <enroll-key>\n\n",
+		strings.TrimPrefix(strings.TrimPrefix(host, "https://"), "http://"), portHint(*listen, *public), secure.EncodeKey(pub))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -101,7 +125,9 @@ func main() {
 	if *certFile != "" {
 		err = hs.ListenAndServeTLS(*certFile, *keyFile)
 	} else {
-		log.Warn("serving plain HTTP: put a TLS terminator in front, MCP URLs carry secrets")
+		if *plain {
+			log.Warn("plain HTTP MCP endpoints are enabled without TLS: tokens and commands cross the network in clear; put a TLS terminator in front or drop -plain")
+		}
 		err = hs.ListenAndServe()
 	}
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {

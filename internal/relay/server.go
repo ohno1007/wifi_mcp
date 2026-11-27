@@ -8,15 +8,18 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/ohno1007/wifi_mcp/internal/secure"
 	"github.com/ohno1007/wifi_mcp/internal/wire"
 )
 
@@ -34,7 +37,12 @@ type Config struct {
 	MaxSessions    int           // per device
 	MaxBody        int64         // per MCP POST body
 	Retention      time.Duration // forget devices unseen this long
-	Logger         *slog.Logger
+	// AllowPlain also serves the unencrypted HTTP MCP endpoints (/mcp, /sse,
+	// /messages) and plain device links (/ws/device). Only safe behind HTTPS;
+	// without it the relay speaks WMS1 only: devices on /wms/device, AI-side
+	// bridges (mcpc) on /wms/client/{route}.
+	AllowPlain bool
+	Logger     *slog.Logger
 }
 
 func (c *Config) defaults() {
@@ -64,6 +72,9 @@ type Server struct {
 	log   *slog.Logger
 	store *Store
 	lim   *failLimiter
+
+	static  secure.Key // WMS1 identity; devices pin the public half
+	preauth atomic.Int32
 
 	mu      sync.Mutex
 	devices map[string]*Device
@@ -95,9 +106,16 @@ func New(cfg Config) (*Server, error) {
 	default:
 		cfg.EnrollKey = st.EnrollKey()
 	}
-	return &Server{cfg: cfg, log: cfg.Logger, store: st, lim: newFailLimiter(10, time.Minute),
+	sk, err := st.StaticKey()
+	if err != nil {
+		return nil, err
+	}
+	return &Server{cfg: cfg, log: cfg.Logger, store: st, lim: newFailLimiter(10, time.Minute), static: sk,
 		devices: map[string]*Device{}, stop: make(chan struct{})}, nil
 }
+
+// PublicKey is the relay's WMS1 public key, which devices must be given (pinned).
+func (s *Server) PublicKey() []byte { return s.static.Public[:] }
 
 // EnrollKey returns the key devices must present to register.
 func (s *Server) EnrollKey() string { return s.cfg.EnrollKey }
@@ -108,16 +126,20 @@ func (s *Server) Store() *Store { return s.store }
 // Handler returns the HTTP handler serving every endpoint.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /ws/device", s.handleDeviceWS)
+	mux.HandleFunc("GET /wms/device", s.handleDeviceSecure)
+	mux.HandleFunc("GET /wms/client/{route}", s.handleBridge)
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 	mux.HandleFunc("GET /admin/devices", s.handleAdminDevices)
-	for _, p := range []string{"/mcp", "/mcp/{token}"} {
-		mux.HandleFunc("POST "+p, s.handleMCPPost)
-		mux.HandleFunc("GET "+p, s.handleMCPGet)
-		mux.HandleFunc("DELETE "+p, s.handleMCPDelete)
+	if s.cfg.AllowPlain {
+		mux.HandleFunc("GET /ws/device", s.handleDeviceWS)
+		for _, p := range []string{"/mcp", "/mcp/{token}"} {
+			mux.HandleFunc("POST "+p, s.handleMCPPost)
+			mux.HandleFunc("GET "+p, s.handleMCPGet)
+			mux.HandleFunc("DELETE "+p, s.handleMCPDelete)
+		}
+		mux.HandleFunc("GET /sse/{token}", s.handleSSE)
+		mux.HandleFunc("POST /messages/{token}", s.handleMessages)
 	}
-	mux.HandleFunc("GET /sse/{token}", s.handleSSE)
-	mux.HandleFunc("POST /messages/{token}", s.handleMessages)
 	return mux
 }
 
@@ -138,9 +160,26 @@ func (s *Server) Run(ctx context.Context) {
 	}
 }
 
-// Close stops housekeeping and flushes the store.
+// Close stops housekeeping, tells connected devices to reconnect elsewhere
+// (hijacked WebSockets are not closed by http.Server.Shutdown) and flushes the
+// store.
 func (s *Server) Close() {
 	s.once.Do(func() { close(s.stop) })
+	s.mu.Lock()
+	devs := make([]*Device, 0, len(s.devices))
+	for _, d := range s.devices {
+		devs = append(devs, d)
+	}
+	s.mu.Unlock()
+	for _, d := range devs {
+		d.mu.Lock()
+		c := d.conn
+		d.mu.Unlock()
+		if c != nil {
+			c.cancel()
+			_ = c.ws.Close(websocket.StatusGoingAway, "relay shutting down")
+		}
+	}
 	_ = s.store.Flush()
 }
 
@@ -248,7 +287,19 @@ func (s *Server) handleAdminDevices(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(rows)
 }
 
-// handleDeviceWS accepts a device link: handshake, then frame pump.
+// ---- device links ----
+
+const maxPreauth = 128 // concurrent device connections that have not finished authenticating
+
+// helloIO is the control-plane exchange of a device handshake, abstracted over
+// "plain WebSocket text messages" and "first WMS1 messages".
+type helloIO struct {
+	read   func(ctx context.Context) ([]byte, error)
+	write  func(ctx context.Context, v any) error
+	reject func(code, msg string)
+}
+
+// handleDeviceWS accepts an unencrypted device link (AllowPlain only).
 func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	if s.lim.blocked(ip) {
@@ -265,37 +316,133 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer c.CloseNow()
 	c.SetReadLimit(64 << 10) // until authenticated
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	fail := func(code, msg string) {
-		b, _ := json.Marshal(wire.ErrorMsg{T: "error", Code: code, Message: msg})
-		wctx, wc := context.WithTimeout(ctx, 5*time.Second)
-		defer wc()
-		_ = c.Write(wctx, websocket.MessageText, b)
-		_ = c.Close(websocket.StatusPolicyViolation, code)
+	hio := helloIO{
+		read: func(ctx context.Context) ([]byte, error) {
+			typ, data, err := c.Read(ctx)
+			if err == nil && typ != websocket.MessageText {
+				err = errors.New("expected a text message")
+			}
+			return data, err
+		},
+		write: func(ctx context.Context, v any) error {
+			b, _ := json.Marshal(v)
+			return c.Write(ctx, websocket.MessageText, b)
+		},
+		reject: func(code, msg string) {
+			b, _ := json.Marshal(wire.ErrorMsg{T: "error", Code: code, Message: msg})
+			wctx, wc := context.WithTimeout(ctx, 5*time.Second)
+			defer wc()
+			_ = c.Write(wctx, websocket.MessageText, b)
+			_ = c.Close(websocket.StatusPolicyViolation, code)
+		},
 	}
+	s.serveDevice(ctx, cancel, ip, c, hio, wire.NewPlainLink(c), func() { c.SetReadLimit(wire.MaxMessage) })
+}
+
+// handleDeviceSecure accepts a WMS1 device link: Noise_NK against the relay's
+// pinned static key, then hello/welcome and frames as encrypted records.
+func (s *Server) handleDeviceSecure(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if s.lim.blocked(ip) {
+		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
+		return
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:    []string{wire.Subprotocol},
+		CompressionMode: websocket.CompressionDisabled, // ciphertext does not compress; WMS1 deflates before encrypting
+	})
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(wire.SecureReadLimit)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 
 	hctx, hc := context.WithTimeout(ctx, 10*time.Second)
-	typ, data, err := c.Read(hctx)
+	sc, _, err := secure.Accept(hctx, wire.WSMsg{C: c}, secure.Config{Static: s.static, Prologue: secure.LinkPrologue}, nil)
+	hc()
+	if err != nil {
+		s.lim.fail(ip)
+		s.log.Info("device handshake failed", "ip", ip, "err", err)
+		_ = c.Close(websocket.StatusPolicyViolation, "handshake failed")
+		return
+	}
+	sc.SetMaxMessage(64 << 10) // until authenticated
+
+	hio := helloIO{
+		read: sc.Recv,
+		write: func(ctx context.Context, v any) error {
+			b, _ := json.Marshal(v)
+			return sc.Send(ctx, b, false)
+		},
+		reject: func(code, msg string) {
+			b, _ := json.Marshal(wire.ErrorMsg{T: "error", Code: code, Message: msg})
+			wctx, wc := context.WithTimeout(ctx, 5*time.Second)
+			defer wc()
+			_ = sc.Send(wctx, b, false)
+			_ = c.Close(websocket.StatusPolicyViolation, code)
+		},
+	}
+	s.serveDevice(ctx, cancel, ip, c, hio, wire.NewSecureLink(c, sc), func() { sc.SetMaxMessage(wire.MaxMessage) })
+}
+
+func validRoute(r string) bool {
+	if len(r) != 32 {
+		return false
+	}
+	for _, ch := range r {
+		if !(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// serveDevice authenticates the hello, then pumps frames until the link drops.
+func (s *Server) serveDevice(ctx context.Context, cancel context.CancelFunc, ip string, c *websocket.Conn,
+	hio helloIO, link wire.Link, afterAuth func()) {
+
+	if s.preauth.Add(1) > maxPreauth {
+		s.preauth.Add(-1)
+		hio.reject("busy", "too many connections being set up")
+		return
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			s.preauth.Add(-1)
+		}
+	}
+	defer release()
+
+	hctx, hc := context.WithTimeout(ctx, 10*time.Second)
+	data, err := hio.read(hctx)
 	hc()
 	var h wire.Hello
-	if err != nil || typ != websocket.MessageText || json.Unmarshal(data, &h) != nil || h.T != "hello" || h.V != wire.Version {
-		fail(wire.CodeBadHello, "expected a hello message (protocol v1)")
+	if err != nil || json.Unmarshal(data, &h) != nil || h.T != "hello" || h.V != wire.Version {
+		hio.reject(wire.CodeBadHello, "expected a hello message (protocol v1)")
+		return
+	}
+	if h.Route != "" && !validRoute(h.Route) {
+		hio.reject(wire.CodeBadHello, "malformed route")
 		return
 	}
 
 	var rec Record
 	var secret, token string
-	welcome := wire.Welcome{T: "welcome", Base: strings.TrimRight(s.cfg.PublicURL, "/")}
+	welcome := wire.Welcome{T: "welcome", Base: strings.TrimRight(s.cfg.PublicURL, "/"), Plain: s.cfg.AllowPlain}
 	if h.Secret != "" {
 		var ok bool
 		if rec, ok = s.store.LookupSecret(h.Secret); !ok {
 			if subtle.ConstantTimeCompare([]byte(h.EnrollKey), []byte(s.cfg.EnrollKey)) != 1 {
 				s.lim.fail(ip)
 			}
-			fail(wire.CodeUnknownDev, "device secret not recognised; re-enroll")
+			hio.reject(wire.CodeUnknownDev, "device secret not recognised; re-enroll")
 			return
 		}
 		welcome.Resumed = true
@@ -305,7 +452,7 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	} else {
 		if subtle.ConstantTimeCompare([]byte(h.EnrollKey), []byte(s.cfg.EnrollKey)) != 1 {
 			s.lim.fail(ip)
-			fail(wire.CodeBadEnrollKey, "bad enroll key")
+			hio.reject(wire.CodeBadEnrollKey, "bad enroll key")
 			return
 		}
 		name := h.Name
@@ -314,20 +461,21 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 		}
 		rec, secret, token = s.store.Create(name, h.Meta, s.ttlFor(h.TTL))
 	}
+	if h.Route != "" {
+		if err := s.store.SetRoute(rec.ID, h.Route); err != nil {
+			hio.reject(wire.CodeRouteTaken, err.Error())
+			return
+		}
+	}
 	s.store.Touch(rec.ID, h.Name, h.Meta)
 	welcome.DeviceID, welcome.Secret, welcome.Token, welcome.Expires = rec.ID, secret, token, rec.Expires
 
-	wb, _ := json.Marshal(welcome)
-	wctx, wc := context.WithTimeout(ctx, 10*time.Second)
-	err = c.Write(wctx, websocket.MessageText, wb)
-	wc()
-	if err != nil {
-		return
-	}
-	c.SetReadLimit(wire.MaxMessage)
-
+	// Mark the device online BEFORE telling it so: once it knows it is
+	// connected, a client request must never be refused as "offline". Frames
+	// queued for it wait in the batcher until the writer starts below, so the
+	// welcome still reaches the device first.
 	dev := s.device(rec.ID)
-	dc := &devConn{ws: c, bt: wire.NewBatcher(2048, 256<<10), cancel: cancel, since: time.Now()}
+	dc := &devConn{ws: c, link: link, bt: wire.NewBatcher(2048, 256<<10), cancel: cancel, since: time.Now()}
 	if old := dev.attach(dc); old != nil {
 		old.cancel()
 		_ = old.ws.Close(4001, "replaced by a newer connection")
@@ -335,16 +483,25 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	if token != "" { // old sessions belong to a URL that no longer works
 		dev.closeAllSessions()
 	}
-	s.log.Info("device online", "device", rec.ID, "name", rec.Name, "ip", ip, "resumed", welcome.Resumed,
-		"compression", c.Subprotocol() != "" && s.cfg.Compression != websocket.CompressionDisabled)
+	wctx, wc := context.WithTimeout(ctx, 10*time.Second)
+	err = hio.write(wctx, welcome)
+	wc()
+	if err != nil {
+		dc.bt.Close()
+		dev.detach(dc)
+		return
+	}
+	afterAuth()
+	release()
+	s.log.Info("device online", "device", rec.ID, "name", rec.Name, "ip", ip, "resumed", welcome.Resumed, "e2e_route", h.Route != "")
 
 	// writer
 	go func() {
-		err := dc.bt.Run(ctx, func(ctx context.Context, b []byte) error {
+		err := dc.bt.Run(ctx, func(ctx context.Context, b []byte, opaque bool) error {
 			wctx, wc := context.WithTimeout(ctx, 30*time.Second)
 			defer wc()
 			dev.bytesOut.Add(uint64(len(b)))
-			return c.Write(wctx, websocket.MessageBinary, b)
+			return link.WriteBatch(wctx, b, opaque)
 		})
 		if err != nil && ctx.Err() == nil {
 			s.log.Debug("device writer stopped", "device", rec.ID, "err", err)
@@ -361,7 +518,7 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-t.C:
 				pctx, pc := context.WithTimeout(ctx, 15*time.Second)
-				err := c.Ping(pctx)
+				err := link.Ping(pctx)
 				pc()
 				if err != nil {
 					s.log.Info("device ping failed", "device", rec.ID, "err", err)
@@ -374,12 +531,12 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 
 	// reader
 	for {
-		typ, data, err := c.Read(ctx)
+		data, err := link.ReadBatch(ctx)
 		if err != nil {
+			if ctx.Err() == nil {
+				s.log.Info("device link error", "device", rec.ID, "err", err)
+			}
 			break
-		}
-		if typ != websocket.MessageBinary {
-			continue
 		}
 		if err := wire.Decode(data, func(f wire.Frame) error { dev.onFrame(f); return nil }); err != nil {
 			s.log.Warn("bad frame from device", "device", rec.ID, "err", err)
@@ -391,4 +548,103 @@ func (s *Server) handleDeviceWS(w http.ResponseWriter, r *http.Request) {
 	dev.detach(dc)
 	s.store.Touch(rec.ID, "", nil)
 	s.log.Info("device offline", "device", rec.ID)
+}
+
+// handleBridge connects an AI-side bridge to a device. The relay cannot read
+// or forge anything that passes: it only moves the bridge's WMS1 messages to
+// the device inside SData frames and back.
+func (s *Server) handleBridge(w http.ResponseWriter, r *http.Request) {
+	ip := s.clientIP(r)
+	if s.lim.blocked(ip) {
+		http.Error(w, "too many failed attempts", http.StatusTooManyRequests)
+		return
+	}
+	rec, ok := s.store.LookupRoute(r.PathValue("route"))
+	if !ok {
+		s.lim.fail(ip)
+		http.Error(w, "unknown route", http.StatusNotFound)
+		return
+	}
+	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+		Subprotocols:    []string{"wms1"},
+		CompressionMode: websocket.CompressionDisabled,
+	})
+	if err != nil {
+		return
+	}
+	defer c.CloseNow()
+	c.SetReadLimit(wire.SecureReadLimit)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dev := s.device(rec.ID)
+	sess, err := dev.newOpaque(ctx, ip)
+	if err != nil {
+		code := websocket.StatusCode(4503) // device offline
+		if errors.Is(err, errTooMany) || errors.Is(err, errBusy) {
+			code = 4429
+		}
+		_ = c.Close(code, err.Error())
+		return
+	}
+	defer dev.removeSession(sess, true)
+	sub := sess.subscribe()
+	if sub == nil {
+		return
+	}
+
+	go func() { // device → bridge
+		for {
+			select {
+			case m := <-sub.ch:
+				wctx, wc := context.WithTimeout(ctx, 30*time.Second)
+				err := c.Write(wctx, websocket.MessageBinary, m)
+				wc()
+				if err != nil {
+					cancel()
+					return
+				}
+			case <-sub.done: // device refused the handshake, or the session was closed
+				_ = c.Close(websocket.StatusPolicyViolation, "closed by device")
+				cancel()
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	go func() { // keepalive towards the bridge
+		t := time.NewTicker(25 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				pctx, pc := context.WithTimeout(ctx, 15*time.Second)
+				err := c.Ping(pctx)
+				pc()
+				if err != nil {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	for first := true; ; first = false { // bridge → device
+		rctx, rc := ctx, context.CancelFunc(func() {})
+		if first { // a bridge must start its handshake promptly
+			rctx, rc = context.WithTimeout(ctx, 10*time.Second)
+		}
+		typ, data, err := c.Read(rctx)
+		rc()
+		if err != nil || typ != websocket.MessageBinary {
+			return
+		}
+		sess.touch()
+		if err := dev.send(ctx, wire.Frame{Type: wire.TypeSData, SID: sess.sid, Payload: data}); err != nil {
+			return
+		}
+	}
 }

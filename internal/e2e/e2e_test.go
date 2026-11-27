@@ -48,13 +48,20 @@ type rig struct {
 	env      *tools.Env
 }
 
-func newRig(t *testing.T, readonly bool) *rig {
+func newRig(t *testing.T, readonly bool) *rig { return newRigRec(t, readonly, nil) }
+
+func newRigRec(t *testing.T, readonly bool, rec *recorder) *rig {
 	t.Helper()
-	srv, err := relay.New(relay.Config{EnrollKey: enrollKey, Compression: websocket.CompressionContextTakeover, Logger: quiet})
+	srv, err := relay.New(relay.Config{AllowPlain: true, EnrollKey: enrollKey, Compression: websocket.CompressionContextTakeover, Logger: quiet})
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{t: t, relay: srv, ts: httptest.NewServer(srv.Handler()), state: filepath.Join(t.TempDir(), "state.json"), readonly: readonly}
+	ts := httptest.NewUnstartedServer(srv.Handler())
+	if rec != nil {
+		ts.Listener = recListener{ts.Listener, rec}
+	}
+	ts.Start()
+	r := &rig{t: t, relay: srv, ts: ts, state: filepath.Join(t.TempDir(), "state.json"), readonly: readonly}
 	t.Cleanup(func() { r.stopDevice(); r.ts.Close(); srv.Close() })
 	r.startDevice(false)
 	return r
@@ -66,7 +73,7 @@ func (r *rig) startDevice(rotate bool) {
 	r.env = tools.Register(reg, tools.Config{ReadOnly: r.readonly, MaxOutput: 64 << 10})
 	srv := &mcp.Server{Name: "test-device", Version: "t", Tools: reg}
 	ready := make(chan device.Info, 4)
-	cl, err := device.New(device.Options{
+	cl, err := device.New(device.Options{AllowPlain: true,
 		Server: r.ts.URL, EnrollKey: enrollKey, Name: "unit", StatePath: r.state, Rotate: rotate,
 		Compression: websocket.CompressionContextTakeover, Handler: srv, Log: quiet,
 		OnReady: func(i device.Info) { ready <- i },
@@ -454,10 +461,10 @@ func TestOfflineAndResumeAndRotate(t *testing.T) {
 }
 
 func TestBadEnrollKeyIsFatal(t *testing.T) {
-	srv, _ := relay.New(relay.Config{EnrollKey: enrollKey, Logger: quiet})
+	srv, _ := relay.New(relay.Config{AllowPlain: true, EnrollKey: enrollKey, Logger: quiet})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
-	cl, _ := device.New(device.Options{Server: ts.URL, EnrollKey: "wrong", StatePath: filepath.Join(t.TempDir(), "s.json"),
+	cl, _ := device.New(device.Options{AllowPlain: true, Server: ts.URL, EnrollKey: "wrong", StatePath: filepath.Join(t.TempDir(), "s.json"),
 		Handler: &mcp.Server{Tools: mcp.NewRegistry()}, Log: quiet})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -468,7 +475,7 @@ func TestBadEnrollKeyIsFatal(t *testing.T) {
 }
 
 func TestCompressionNegotiated(t *testing.T) {
-	srv, _ := relay.New(relay.Config{EnrollKey: enrollKey, Compression: websocket.CompressionContextTakeover, Logger: quiet})
+	srv, _ := relay.New(relay.Config{AllowPlain: true, EnrollKey: enrollKey, Compression: websocket.CompressionContextTakeover, Logger: quiet})
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -541,7 +548,7 @@ func (c countingConn) Write(p []byte) (int, error) {
 // wireBytes runs the same logcat-like workload and returns how many bytes the
 // relay<->device link carried.
 func wireBytes(t *testing.T, mode websocket.CompressionMode) int64 {
-	srv, err := relay.New(relay.Config{EnrollKey: enrollKey, Compression: mode, Logger: quiet})
+	srv, err := relay.New(relay.Config{AllowPlain: true, EnrollKey: enrollKey, Compression: mode, Logger: quiet})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,7 +565,7 @@ func wireBytes(t *testing.T, mode websocket.CompressionMode) int64 {
 	env := tools.Register(reg, tools.Config{MaxOutput: 64 << 10})
 	defer env.Shutdown()
 	ready := make(chan device.Info, 1)
-	cl, _ := device.New(device.Options{Server: devTS.URL, EnrollKey: enrollKey, StatePath: filepath.Join(t.TempDir(), "s.json"),
+	cl, _ := device.New(device.Options{AllowPlain: true, Server: devTS.URL, EnrollKey: enrollKey, StatePath: filepath.Join(t.TempDir(), "s.json"),
 		Compression: mode, Handler: &mcp.Server{Name: "d", Tools: reg}, Log: quiet, OnReady: func(i device.Info) { ready <- i }})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
