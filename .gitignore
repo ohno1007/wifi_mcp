@@ -1,0 +1,4 @@
+dist/
+*.test
+relay-data.json
+mcpd-state.json
